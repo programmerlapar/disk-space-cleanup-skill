@@ -1,0 +1,1057 @@
+#!/usr/bin/env python3
+"""clean-storage — reclaim regenerable disk space on this Mac.
+
+Scans a curated set of caches and history stores, shows what it will free,
+asks for confirmation, then cleans with honest per-target progress.
+
+Nothing is deleted unless you confirm (or pass --yes). Irreversible targets
+(opencode history, stale worktrees, docker prune) need an explicit flag and,
+interactively, a typed confirmation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+VERSION = "1.0.0"
+HOME = Path.home()
+QUIET = False
+
+UNICODE_OK = True
+try:
+    "✓".encode(sys.stdout.encoding or "utf-8")
+except (UnicodeEncodeError, LookupError):
+    UNICODE_OK = False
+
+SYM = {
+    "ok": "✓" if UNICODE_OK else "+",
+    "fail": "✗" if UNICODE_OK else "x",
+    "warn": "!" if UNICODE_OK else "!",
+    "info": "·" if UNICODE_OK else "-",
+    "pend": "◐" if UNICODE_OK else ".",
+}
+
+SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE_OK else "|/-\\"
+
+
+# ---------------------------------------------------------------------------
+# Styled output
+# ---------------------------------------------------------------------------
+
+class UI:
+    def __init__(self, color: bool):
+        self.color = color
+
+    def _c(self, code: str, text: str) -> str:
+        if not self.color:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def bold(self, t: str) -> str:
+        return self._c("1", t)
+
+    def dim(self, t: str) -> str:
+        return self._c("2", t)
+
+    def red(self, t: str) -> str:
+        return self._c("31", t)
+
+    def green(self, t: str) -> str:
+        return self._c("32", t)
+
+    def yellow(self, t: str) -> str:
+        return self._c("33", t)
+
+    def cyan(self, t: str) -> str:
+        return self._c("36", t)
+
+
+def _tty(fd: int) -> bool:
+    try:
+        return os.isatty(fd)
+    except OSError:
+        return False
+
+
+IS_TTY = _tty(sys.stdout.fileno())
+COLOR = (
+    IS_TTY
+    and not os.environ.get("NO_COLOR")
+    and os.environ.get("TERM", "") != "dumb"
+)
+ui = UI(COLOR)
+
+
+class Spinner:
+    """One-line pending state. Honest: no fake percentages."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def __enter__(self):
+        if QUIET or not IS_TTY:
+            return self
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+        return self
+
+    def _spin(self):
+        i = 0
+        while not self._stop.is_set():
+            frame = SPIN_FRAMES[i % len(SPIN_FRAMES)]
+            sys.stdout.write(f"\r  {ui.cyan(frame)} {self.text}")
+            sys.stdout.flush()
+            if self._stop.wait(0.08):
+                break
+            i += 1
+
+    def stop(self):
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            self._thread = None
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def human(n) -> str:
+    n = float(max(0, int(n)))
+    if n < 1024:
+        return f"{int(n)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024.0 or unit == "TB":
+            return f"{n:.1f} {unit}" if n < 10 else f"{n:.0f} {unit}"
+    return f"{n:.0f} TB"
+
+
+def disk_usage():
+    return shutil.disk_usage(str(HOME))
+
+
+class CleanupError(Exception):
+    pass
+
+
+def _guard_leaf(p: Path) -> None:
+    """Refuse to touch anything whose parent is outside the user's home."""
+    try:
+        parent = p.parent.resolve()
+        home_r = HOME.resolve()
+    except OSError as exc:
+        raise CleanupError(f"could not resolve {p}: {exc}") from exc
+    if p.name in ("", ".", ".."):
+        raise CleanupError(f"refusing unsafe path: {p}")
+    if parent != home_r and home_r not in parent.parents:
+        raise CleanupError(f"refusing unsafe path: {p}")
+
+
+def dir_size(p: Path) -> int:
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return 0
+    if stat.S_ISLNK(st.st_mode):
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size
+    total = 0
+    for root, _dirs, files in os.walk(p, onerror=lambda _e: None, followlinks=False):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def remove_path(p: Path) -> None:
+    if p.is_symlink() or p.is_file():
+        _guard_leaf(p)
+        p.unlink(missing_ok=True)
+    elif p.is_dir():
+        _guard_leaf(p)
+        shutil.rmtree(p)
+    # missing -> no-op
+
+
+def empty_dir(p: Path) -> None:
+    if not p.is_dir():
+        return
+    _guard_leaf(p)
+    with os.scandir(p) as entries:
+        children = [Path(e.path) for e in entries]
+    for child in children:
+        remove_path(child)
+
+
+# ---------------------------------------------------------------------------
+# Target model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Measured:
+    size: int = 0
+    extra: str = ""
+    blocked: Optional[str] = None
+    work: Optional[bool] = None
+
+    def is_work(self) -> bool:
+        return self.work if self.work is not None else self.size > 0
+
+
+@dataclass
+class Outcome:
+    freed: int
+    message: str = ""
+    ok: bool = True
+
+
+@dataclass
+class Ctx:
+    dry_run: bool
+    opencode_days: int
+    codex_days: int
+    worktrees_days: int
+
+
+@dataclass
+class Target:
+    key: str
+    title: str
+    note: str
+    destructive: bool
+    measure: Callable[[Ctx], Measured]
+    clean: Callable[[Ctx], Outcome]
+
+
+# ---------------------------------------------------------------------------
+# Default (regenerable) targets
+# ---------------------------------------------------------------------------
+
+def _folder_measure(folders):
+    def measure(_ctx: Ctx) -> Measured:
+        return Measured(size=sum(dir_size(f) for f in folders))
+    return measure
+
+
+def _folder_clean(folders, keep_root: bool = True):
+    def clean(_ctx: Ctx) -> Outcome:
+        before = sum(dir_size(f) for f in folders)
+        errors = []
+        for f in folders:
+            try:
+                if keep_root:
+                    empty_dir(f)
+                else:
+                    remove_path(f)
+            except OSError as exc:
+                errors.append(f"{f}: {exc.strerror or exc}")
+            except CleanupError as exc:
+                errors.append(str(exc))
+        after = sum(dir_size(f) for f in folders)
+        freed = max(0, before - after)
+        if errors:
+            return Outcome(freed, "; ".join(errors[:2]), ok=False)
+        return Outcome(freed)
+    return clean
+
+
+YARN_CACHE = [HOME / ".yarn/berry/cache"]
+NPM_CACHE = [HOME / ".npm/_cacache", HOME / ".npm/_npx"]
+QMD_MODELS = [HOME / ".cache/qmd/models"]
+CODEX_RUNTIMES = [HOME / ".cache/codex-runtimes"]
+LMSTUDIO_BACKENDS = [HOME / ".lmstudio/extensions/backends"]
+HERMES_NODE_MODULES = [HOME / ".hermes/hermes-agent/node_modules"]
+
+GOOGLE_UPDATER = HOME / "Library/Application Support/Google/GoogleUpdater"
+DISCORD_DIR = HOME / "Library/Application Support/discord"
+
+
+def _google_old_logs():
+    return [
+        GOOGLE_UPDATER / "updater.log.old",
+        GOOGLE_UPDATER / "updater_history.jsonl.old",
+    ]
+
+
+def measure_google_updater(_ctx: Ctx) -> Measured:
+    base = GOOGLE_UPDATER
+    if not base.is_dir():
+        return Measured()
+    size = dir_size(base / "crx_cache")
+    for p in _google_old_logs():
+        try:
+            size += p.stat().st_size
+        except OSError:
+            pass
+    return Measured(size=size)
+
+
+def clean_google_updater(_ctx: Ctx) -> Outcome:
+    before = measure_google_updater(_ctx).size
+    try:
+        empty_dir(GOOGLE_UPDATER / "crx_cache")
+        for p in _google_old_logs():
+            if p.exists():
+                remove_path(p)
+    except (OSError, CleanupError) as exc:
+        after = measure_google_updater(_ctx).size
+        return Outcome(max(0, before - after), str(exc), ok=False)
+    after = measure_google_updater(_ctx).size
+    return Outcome(max(0, before - after))
+
+
+def _version_key(p: Path):
+    tail = p.name.split("-")[-1]
+    parts = []
+    for chunk in tail.split("."):
+        try:
+            parts.append(int(chunk))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def _discord_old_versions():
+    if not DISCORD_DIR.is_dir():
+        return []
+    dirs = [
+        p for p in DISCORD_DIR.iterdir()
+        if p.is_dir() and not p.is_symlink() and p.name.startswith("app-")
+    ]
+    dirs.sort(key=_version_key)
+    return dirs[:-1] if len(dirs) > 1 else []
+
+
+def measure_discord(_ctx: Ctx) -> Measured:
+    old = _discord_old_versions()
+    return Measured(size=sum(dir_size(p) for p in old), extra=(
+        ", ".join(p.name for p in old) if old else ""
+    ))
+
+
+def clean_discord(_ctx: Ctx) -> Outcome:
+    old = _discord_old_versions()
+    before = sum(dir_size(p) for p in old)
+    errors = []
+    for p in old:
+        try:
+            remove_path(p)
+        except (OSError, CleanupError) as exc:
+            errors.append(str(exc))
+    after = sum(dir_size(p) for p in old)
+    freed = max(0, before - after)
+    if errors:
+        return Outcome(freed, "; ".join(errors[:2]), ok=False)
+    return Outcome(freed)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: opencode session history
+# ---------------------------------------------------------------------------
+
+OPENCODE_DATA = HOME / ".local/share/opencode"
+OPENCODE_DB = OPENCODE_DATA / "opencode.db"
+
+
+def _opencode_old_session_ids(days: int):
+    db = OPENCODE_DB
+    if not db.exists():
+        return []
+    cutoff = int((time.time() - days * 86400) * 1000)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=20)
+    try:
+        con.execute("PRAGMA busy_timeout=20000")
+        rows = con.execute(
+            "SELECT id FROM session WHERE time_updated < ?", (cutoff,)
+        ).fetchall()
+    finally:
+        con.close()
+    return [r[0] for r in rows]
+
+
+def measure_opencode(ctx: Ctx) -> Measured:
+    if not OPENCODE_DB.exists():
+        return Measured(blocked="opencode database not found")
+    ids = _opencode_old_session_ids(ctx.opencode_days)
+    if not ids:
+        return Measured(work=False, extra=f"no sessions untouched for {ctx.opencode_days}+ days")
+    db_size = OPENCODE_DB.stat().st_size
+    return Measured(
+        size=0,
+        work=True,
+        extra=f"{len(ids)} sessions untouched for {ctx.opencode_days}+ days · database {human(db_size)}",
+    )
+
+
+def _table_exists(con, name: str) -> bool:
+    return con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
+_SESSION_CHILD_TABLES = (
+    "part",
+    "message",
+    "todo",
+    "session_message",
+    "session_input",
+    "session_context_epoch",
+    "session_share",
+)
+
+
+def clean_opencode(ctx: Ctx) -> Outcome:
+    db = OPENCODE_DB
+    ids = _opencode_old_session_ids(ctx.opencode_days)
+    if not ids:
+        return Outcome(0)
+
+    def db_bytes() -> int:
+        total = dir_size(db)
+        wal = OPENCODE_DATA / "opencode.db-wal"
+        total += dir_size(wal)
+        return total
+
+    before = db_bytes()
+    con = sqlite3.connect(str(db), timeout=30, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=30000")
+        con.execute("PRAGMA foreign_keys=ON")
+        chunk = 50
+        for i in range(0, len(ids), chunk):
+            batch = ids[i:i + chunk]
+            ph = ",".join("?" * len(batch))
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                for table in _SESSION_CHILD_TABLES:
+                    if not _table_exists(con, table):
+                        continue
+                    if table == "part":
+                        con.execute(f"DELETE FROM part WHERE session_id IN ({ph})", batch)
+                    elif table == "message":
+                        con.execute(f"DELETE FROM message WHERE session_id IN ({ph})", batch)
+                    else:
+                        con.execute(f"DELETE FROM {table} WHERE session_id IN ({ph})", batch)
+                con.execute(f"DELETE FROM session WHERE id IN ({ph})", batch)
+                con.execute(f"DELETE FROM event_sequence WHERE aggregate_id IN ({ph})", batch)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+            try:
+                con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+
+        vacuum_ok = True
+        vacuum_err = ""
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        try:
+            con.execute("VACUUM")
+        except sqlite3.Error as exc:
+            vacuum_ok = False
+            vacuum_err = str(exc)
+    finally:
+        con.close()
+
+    after = db_bytes()
+    freed = max(0, before - after)
+    if vacuum_ok:
+        return Outcome(freed, f"removed {len(ids)} sessions and compacted database")
+    if freed == 0:
+        return Outcome(
+            0,
+            f"removed {len(ids)} sessions, but could not compact the database "
+            f"({vacuum_err}). Close opencode and run again to reclaim space.",
+            ok=False,
+        )
+    return Outcome(freed, f"removed {len(ids)} sessions; compaction incomplete: {vacuum_err}")
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: codex session logs (age-based files)
+# ---------------------------------------------------------------------------
+
+CODEX_SESSION_ROOTS = [HOME / ".codex/sessions", HOME / ".codex/archived_sessions"]
+
+
+def _codex_old_files(days: int):
+    cutoff = time.time() - days * 86400
+    out = []
+    for root in CODEX_SESSION_ROOTS:
+        if not root.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda _e: None, followlinks=False):
+            for name in filenames:
+                p = Path(dirpath) / name
+                try:
+                    st = p.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                        out.append(p)
+                except OSError:
+                    pass
+    return out
+
+
+def measure_codex_sessions(ctx: Ctx) -> Measured:
+    files = _codex_old_files(ctx.codex_days)
+    if not files:
+        return Measured(work=False, extra=f"no logs older than {ctx.codex_days} days")
+    size = 0
+    for p in files:
+        try:
+            size += p.stat().st_size
+        except OSError:
+            pass
+    return Measured(size=size, extra=f"{len(files)} files older than {ctx.codex_days} days")
+
+
+def clean_codex_sessions(ctx: Ctx) -> Outcome:
+    files = _codex_old_files(ctx.codex_days)
+    before = 0
+    freed = 0
+    errors = 0
+    for p in files:
+        try:
+            before = p.stat().st_size
+            remove_path(p)
+            freed += before
+        except (OSError, CleanupError):
+            errors += 1
+    for root in CODEX_SESSION_ROOTS:
+        if not root.is_dir():
+            continue
+        dirs = [d for d in root.rglob("*") if d.is_dir()]
+        dirs.sort(key=lambda d: len(d.parts), reverse=True)
+        for d in dirs:
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+    msg = "" if not errors else f"{errors} files could not be removed"
+    return Outcome(freed, msg, ok=(errors == 0))
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: stale Cursor worktrees
+# ---------------------------------------------------------------------------
+
+CURSOR_WORKTREES = HOME / ".cursor/worktrees"
+
+
+def _latest_mtime(path: Path) -> float:
+    latest = path.stat().st_mtime
+    for root, _dirs, files in os.walk(path, onerror=lambda _e: None, followlinks=False):
+        for name in files:
+            try:
+                mt = os.lstat(os.path.join(root, name)).st_mtime
+                if mt > latest:
+                    latest = mt
+            except OSError:
+                pass
+    return latest
+
+
+def _cursor_stale_worktrees(days: int):
+    cutoff = time.time() - days * 86400
+    out = []
+    if not CURSOR_WORKTREES.is_dir():
+        return out
+    for proj in CURSOR_WORKTREES.iterdir():
+        if not proj.is_dir() or proj.is_symlink():
+            continue
+        for wt in proj.iterdir():
+            if not wt.is_dir() or wt.is_symlink():
+                continue
+            try:
+                if _latest_mtime(wt) < cutoff:
+                    out.append(wt)
+            except OSError:
+                pass
+    return out
+
+
+def measure_cursor_worktrees(ctx: Ctx) -> Measured:
+    stale = _cursor_stale_worktrees(ctx.worktrees_days)
+    if not stale:
+        return Measured(work=False, extra=f"no worktrees untouched for {ctx.worktrees_days}+ days")
+    size = sum(dir_size(p) for p in stale)
+    return Measured(size=size, extra=f"{len(stale)} stale worktrees (untouched {ctx.worktrees_days}+ days)")
+
+
+def clean_cursor_worktrees(ctx: Ctx) -> Outcome:
+    stale = _cursor_stale_worktrees(ctx.worktrees_days)
+    before = sum(dir_size(p) for p in stale)
+    errors = []
+    for p in stale:
+        try:
+            remove_path(p)
+        except (OSError, CleanupError) as exc:
+            errors.append(str(exc))
+    after = sum(dir_size(p) for p in stale)
+    freed = max(0, before - after)
+    if errors:
+        return Outcome(freed, "; ".join(errors[:2]), ok=False)
+    return Outcome(freed)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: docker unused assets
+# ---------------------------------------------------------------------------
+
+def _docker_available() -> bool:
+    if not shutil.which("docker"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _parse_docker_bytes(text: str) -> int:
+    m = re.search(r"Total reclaimed space:\s*([\d.]+)\s*([kKMGTP]?B)", text)
+    if not m:
+        return 0
+    value = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3,
+            "TB": 1024 ** 4, "PB": 1024 ** 5}
+    return int(value * mult.get(unit, 1))
+
+
+def measure_docker(_ctx: Ctx) -> Measured:
+    if not _docker_available():
+        return Measured(blocked="Docker daemon is not running")
+    return Measured(work=True, extra="unused images, stopped containers, networks, build cache")
+
+
+def clean_docker(_ctx: Ctx) -> Outcome:
+    if not _docker_available():
+        return Outcome(0, "Docker daemon is not running", ok=False)
+    with Spinner("Running docker system prune…"):
+        proc = subprocess.run(
+            ["docker", "system", "prune", "-af"],
+            capture_output=True, text=True, timeout=900,
+        )
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip().splitlines()
+        return Outcome(0, msg[-1][:200] if msg else "docker prune failed", ok=False)
+    return Outcome(_parse_docker_bytes(proc.stdout))
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+TARGETS = [
+    Target("yarn-cache", "Yarn cache", "Yarn package cache (rebuilt on next install)",
+           False, _folder_measure(YARN_CACHE), _folder_clean(YARN_CACHE, True)),
+    Target("npm-cache", "npm cache", "npm cache and npx store (rebuilt on next install)",
+           False, _folder_measure(NPM_CACHE), _folder_clean(NPM_CACHE, False)),
+    Target("qmd-models", "QMD models", "QMD models (re-downloaded on next query)",
+           False, _folder_measure(QMD_MODELS), _folder_clean(QMD_MODELS, True)),
+    Target("codex-runtimes", "Codex runtimes", "Codex runtime cache (rebuilt when next needed)",
+           False, _folder_measure(CODEX_RUNTIMES), _folder_clean(CODEX_RUNTIMES, True)),
+    Target("google-updater", "Chrome updater cache", "Chrome updater crx cache and old logs",
+           False, measure_google_updater, clean_google_updater),
+    Target("lmstudio-backends", "LM Studio backends", "LM Studio backends (re-downloaded on use)",
+           False, _folder_measure(LMSTUDIO_BACKENDS), _folder_clean(LMSTUDIO_BACKENDS, True)),
+    Target("discord-old-version", "Discord old version", "Previous Discord app version",
+           False, measure_discord, clean_discord),
+    Target("hermes-node-modules", "Hermes dependencies", "Hermes node_modules (reinstall to restore)",
+           True, _folder_measure(HERMES_NODE_MODULES), _folder_clean(HERMES_NODE_MODULES, False)),
+    Target("codex-sessions", "Codex session logs", "Codex session logs (age-based)",
+           True, measure_codex_sessions, clean_codex_sessions),
+    Target("cursor-worktrees", "Cursor worktrees", "Stale Cursor worktrees (uncommitted work lost)",
+           True, measure_cursor_worktrees, clean_cursor_worktrees),
+    Target("docker-prune", "Docker prune", "Docker unused images, containers, networks",
+           True, measure_docker, clean_docker),
+    Target("opencode-sessions", "opencode history", "Old opencode sessions (conversation history lost)",
+           True, measure_opencode, clean_opencode),
+]
+
+TARGETS_BY_KEY = {t.key: t for t in TARGETS}
+
+DEFAULT_KEYS = [
+    "yarn-cache", "npm-cache", "qmd-models", "codex-runtimes",
+    "google-updater", "lmstudio-backends", "discord-old-version",
+]
+
+OPT_IN_HINTS = [
+    ("--opencode-days 30", "prune opencode sessions untouched for 30+ days", "opencode-sessions"),
+    ("--codex-days 30", "prune codex session logs older than 30 days", "codex-sessions"),
+    ("--worktrees-days 90", "remove Cursor worktrees untouched for 90+ days", "cursor-worktrees"),
+    ("--dev-deps", "remove Hermes node_modules", "hermes-node-modules"),
+    ("--docker", "docker system prune (unused images/containers)", "docker-prune"),
+    ("--all", "all of the above with default ages", None),
+]
+
+
+# ---------------------------------------------------------------------------
+# Flow
+# ---------------------------------------------------------------------------
+
+def ask(prompt: str) -> bool:
+    if QUIET:
+        return False
+    try:
+        ans = input(f"  {ui.cyan('?')} {prompt} [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return ans in ("y", "yes")
+
+
+def build_selection(args):
+    ctx = Ctx(
+        dry_run=args.dry_run,
+        opencode_days=args.opencode_days or 0,
+        codex_days=args.codex_days or 0,
+        worktrees_days=args.worktrees_days or 0,
+    )
+    include = set(DEFAULT_KEYS)
+    if args.all:
+        include |= {"opencode-sessions", "codex-sessions", "cursor-worktrees",
+                    "hermes-node-modules", "docker-prune"}
+    if args.opencode_days:
+        include.add("opencode-sessions")
+    if args.codex_days:
+        include.add("codex-sessions")
+    if args.worktrees_days:
+        include.add("cursor-worktrees")
+    if args.dev_deps:
+        include.add("hermes-node-modules")
+    if args.docker:
+        include.add("docker-prune")
+    if args.include:
+        for key in args.include.split(","):
+            key = key.strip()
+            if key not in TARGETS_BY_KEY:
+                raise SystemExit(f"clean-storage: unknown target '{key}' (see --help)")
+            include.add(key)
+    if args.skip:
+        for key in args.skip.split(","):
+            key = key.strip()
+            if key not in TARGETS_BY_KEY:
+                raise SystemExit(f"clean-storage: unknown target '{key}' (see --help)")
+            include.discard(key)
+    if "opencode-sessions" in include and not ctx.opencode_days:
+        ctx.opencode_days = 30
+    if "codex-sessions" in include and not ctx.codex_days:
+        ctx.codex_days = 30
+    if "cursor-worktrees" in include and not ctx.worktrees_days:
+        ctx.worktrees_days = 90
+    selected = [t for t in TARGETS if t.key in include]
+    return ctx, selected
+
+
+def print_plan(measured, free_before: int, total: int):
+    print()
+    used = total - free_before
+    pct = (used / total * 100) if total else 0
+    print(f"  {ui.bold('Disk')}   {ui.bold(human(free_before))} free of {human(total)}  ({pct:.0f}% used)")
+    if free_before < 1 * 1024 ** 3:
+        print(f"  {ui.red('!')} {ui.red('Disk is critically full.')}")
+    elif free_before < 5 * 1024 ** 3:
+        print(f"  {ui.yellow('!')} {ui.yellow('Low disk space.')}")
+    print()
+    print(f"  {ui.bold('Plan')}")
+    total_reclaim = 0
+    for t, m in measured:
+        if m.blocked:
+            print(f"    {ui.dim(SYM['info'])} {ui.dim(t.key.ljust(21))} "
+                  f"{ui.dim('—'.rjust(9))}  {ui.dim('unavailable: ' + m.blocked)}")
+            continue
+        icon = ui.yellow(SYM['warn']) if t.destructive else ui.green(SYM['ok'])
+        size_txt = human(m.size) if m.size else "—"
+        print(f"    {icon} {ui.bold(t.key.ljust(21))} {size_txt.rjust(9)}  {ui.dim(t.note)}")
+        if m.extra:
+            print(f"      {ui.dim(m.extra)}")
+        total_reclaim += m.size
+    print()
+    print(f"    {ui.dim('Total known reclaimable'.ljust(21))} "
+          f"{ui.bold((human(total_reclaim) if total_reclaim else '—').rjust(9))}")
+
+
+def print_hints(selected_keys):
+    selected = set(selected_keys)
+    opt_in_keys = {key for _flag, _desc, key in OPT_IN_HINTS if key}
+    if opt_in_keys and opt_in_keys <= selected:
+        return
+    hints = [
+        (flag, desc) for flag, desc, key in OPT_IN_HINTS
+        if key is None or key not in selected
+    ]
+    if not hints:
+        return
+    print()
+    print(f"  {ui.dim('More you can reclaim (opt-in):')}")
+    for flag, desc in hints:
+        print(f"    {ui.cyan(flag.ljust(22))} {ui.dim(desc)}")
+
+
+def print_summary(results, free_before: int, any_failed: bool):
+    freed_total = sum(o.freed for _t, o in results)
+    try:
+        free_after = disk_usage().free
+    except OSError:
+        free_after = free_before
+    print()
+    print(f"  {ui.bold('Summary')}")
+    print(f"    Freed       {ui.green(human(freed_total))}")
+    print(f"    Disk free   {human(free_before)} → {ui.green(human(free_after))}")
+    if any_failed:
+        failed = [t.key for t, o in results if not o.ok]
+        print(f"    {ui.red(SYM['fail'])} Some targets could not finish: {', '.join(failed)}")
+
+
+def main(argv=None) -> int:
+    global QUIET
+
+    parser = argparse.ArgumentParser(
+        prog="clean-storage",
+        description="Reclaim regenerable disk space on this Mac. "
+                    "Scans, previews, confirms, cleans.",
+    )
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="show what would be freed; delete nothing")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="skip confirmation (explicit opt-in flags are still required)")
+    parser.add_argument("--all", action="store_true",
+                        help="include all opt-in targets with default ages")
+    parser.add_argument("--opencode-days", type=int, metavar="N",
+                        help="also prune opencode sessions untouched for N+ days")
+    parser.add_argument("--codex-days", type=int, metavar="N",
+                        help="also prune codex session logs older than N days")
+    parser.add_argument("--worktrees-days", type=int, metavar="N",
+                        help="also remove Cursor worktrees untouched for N+ days")
+    parser.add_argument("--dev-deps", action="store_true",
+                        help="also remove Hermes node_modules")
+    parser.add_argument("--docker", action="store_true",
+                        help="also run docker system prune (unused images/containers)")
+    parser.add_argument("--include", metavar="LIST",
+                        help="comma-separated target keys to include")
+    parser.add_argument("--skip", metavar="LIST",
+                        help="comma-separated target keys to skip")
+    parser.add_argument("--json", action="store_true",
+                        help="machine-readable output (use with --dry-run or --yes)")
+    parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    parser.add_argument("-V", "--version", action="version", version=f"clean-storage {VERSION}")
+    args = parser.parse_args(argv)
+
+    QUIET = args.json
+    if args.no_color:
+        ui.color = False
+
+    for name in ("opencode_days", "codex_days", "worktrees_days"):
+        val = getattr(args, name)
+        if val is not None and val < 1:
+            parser.error(f"--{name.replace('_', '-')} must be a positive integer")
+
+    if args.json and not args.dry_run and not args.yes:
+        parser.error("--json needs --yes to execute or --dry-run to preview")
+
+    ctx, selected = build_selection(args)
+
+    if not QUIET:
+        print(f"\n  {ui.bold('clean-storage')} {ui.dim('v' + VERSION)}")
+        print(f"  {ui.dim('Reclaiming regenerable caches safely.')}")
+
+    try:
+        du = disk_usage()
+        free_before, total = du.free, du.total
+    except OSError:
+        free_before, total = 0, 0
+
+    try:
+        measured = []
+        for t in selected:
+            with Spinner(f"Scanning {t.key}…"):
+                try:
+                    m = t.measure(ctx)
+                except Exception as exc:  # a broken target must not abort the scan
+                    m = Measured(blocked=f"{type(exc).__name__}: {exc}")
+            measured.append((t, m))
+    except KeyboardInterrupt:
+        if not QUIET:
+            print()
+            print(f"  {ui.yellow(SYM['warn'])} Interrupted — nothing was deleted.")
+        return 130
+
+    to_run = [(t, m) for t, m in measured if m.blocked is None and m.is_work()]
+
+    def scan_rows():
+        return [
+            {
+                "key": t.key, "title": t.title, "destructive": t.destructive,
+                "status": "blocked" if m.blocked else ("would_clean" if m.is_work() else "clean"),
+                "reclaimable": m.size, "extra": m.extra,
+                "blocked": m.blocked, "freed": 0, "message": "",
+            }
+            for t, m in measured
+        ]
+
+    if QUIET and args.dry_run:
+        print(json.dumps({
+            "version": VERSION, "dry_run": True,
+            "disk_free_before": free_before, "disk_free_after": free_before,
+            "freed_total": 0, "targets": scan_rows(),
+        }, indent=2))
+        return 0
+    if not QUIET:
+        print_plan(measured, free_before, total)
+
+    if not to_run:
+        if not QUIET:
+            print()
+            print(f"  {ui.green(SYM['ok'])} {ui.bold('Already clean')} — nothing to reclaim.")
+            print_hints([t.key for t, _ in measured])
+        else:
+            print(json.dumps({
+                "version": VERSION, "dry_run": args.dry_run,
+                "disk_free_before": free_before, "disk_free_after": free_before,
+                "freed_total": 0, "targets": scan_rows(),
+            }, indent=2))
+        return 0
+
+    if args.dry_run:
+        if not QUIET:
+            print()
+            print(f"  {ui.dim('Dry run')} — nothing was deleted.")
+            print_hints([t.key for t, _ in measured])
+        return 0
+
+    interactive = IS_TTY and _tty(sys.stdin.fileno()) and not args.json
+
+    if not args.yes:
+        if not interactive:
+            print(ui.red("  Confirmation required: re-run with --yes to execute."))
+            return 2
+        known = sum(m.size for _t, m in to_run)
+        if not ask(f"Clean {len(to_run)} target(s) and reclaim up to "
+                   f"{human(known)}?" if known else f"Clean {len(to_run)} target(s)?"):
+            print("  Cancelled — nothing was deleted.")
+            return 0
+        destructive = [(t, m) for t, m in to_run if t.destructive]
+        if destructive:
+            print()
+            print(f"  {ui.yellow(SYM['warn'])} {ui.bold('Irreversible')} — this permanently removes:")
+            for t, m in destructive:
+                detail = f" ({m.extra})" if m.extra else ""
+                print(f"      {ui.bold(t.key)}{detail}")
+            try:
+                typed = input("  Type DELETE to include them, or press Enter to skip: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                typed = ""
+            if typed != "DELETE":
+                to_run = [(t, m) for t, m in to_run if not t.destructive]
+                print(f"  Skipping irreversible targets — cleaning {len(to_run)} safe target(s).")
+                if not to_run:
+                    print("  Nothing else to do. Nothing was deleted.")
+                    return 0
+
+    results = []
+    any_failed = False
+    try:
+        for t, _m in to_run:
+            with Spinner(f"Cleaning {t.key}…"):
+                try:
+                    outcome = t.clean(ctx)
+                except Exception as exc:
+                    outcome = Outcome(0, f"{type(exc).__name__}: {exc}", ok=False)
+            results.append((t, outcome))
+            if not outcome.ok:
+                any_failed = True
+            if not QUIET:
+                key = t.key.ljust(21)
+                if outcome.ok:
+                    detail = f"freed {human(outcome.freed)}" if outcome.freed else (outcome.message or "done")
+                    print(f"    {ui.green(SYM['ok'])} {ui.bold(key)}  {detail}")
+                else:
+                    print(f"    {ui.red(SYM['fail'])} {ui.bold(key)}  {ui.red(outcome.message or 'failed')}")
+    except KeyboardInterrupt:
+        if not QUIET:
+            print()
+            print(f"  {ui.yellow(SYM['warn'])} Interrupted — completed removals are permanent; "
+                  "remaining targets were not touched.")
+            print_summary(results, free_before, any_failed)
+        return 130
+
+    if QUIET:
+        freed_total = sum(o.freed for _t, o in results)
+        try:
+            free_after = disk_usage().free
+        except OSError:
+            free_after = free_before
+        outcome_by_key = {r[0].key: r[1] for r in results}
+        rows = []
+        for t, m in measured:
+            base = {
+                "key": t.key, "title": t.title, "destructive": t.destructive,
+                "reclaimable": m.size, "extra": m.extra, "blocked": m.blocked,
+            }
+            if m.blocked:
+                rows.append({**base, "status": "blocked", "freed": 0, "message": ""})
+            elif not m.is_work():
+                rows.append({**base, "status": "clean", "freed": 0, "message": ""})
+            elif t.key in outcome_by_key:
+                o = outcome_by_key[t.key]
+                rows.append({**base, "status": "cleaned" if o.ok else "failed",
+                             "freed": o.freed, "message": o.message})
+            else:
+                rows.append({**base, "status": "skipped", "freed": 0, "message": ""})
+        payload = {
+            "version": VERSION,
+            "dry_run": False,
+            "disk_free_before": free_before,
+            "disk_free_after": free_after,
+            "freed_total": freed_total,
+            "targets": rows,
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print_summary(results, free_before, any_failed)
+        print_hints([t.key for t, _ in measured])
+
+    return 1 if any_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

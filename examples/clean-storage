@@ -234,7 +234,6 @@ class Outcome:
 
 @dataclass
 class Ctx:
-    dry_run: bool
     opencode_days: int
     codex_days: int
     worktrees_days: int
@@ -740,7 +739,6 @@ def ask(prompt: str) -> bool:
 
 def build_selection(args):
     ctx = Ctx(
-        dry_run=args.dry_run,
         opencode_days=args.opencode_days or 0,
         codex_days=args.codex_days or 0,
         worktrees_days=args.worktrees_days or 0,

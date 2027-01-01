@@ -136,9 +136,18 @@ disk-space-cleanup-skill/
 │       ├── platforms.md              # macOS / Linux / Windows inspection + targets
 │       └── script-contract.md        # CLI states, flags, guards, verification
 ├── commands/clean-disk.md            # /clean-disk prompt command
-├── examples/clean-storage            # reference implementation (Python 3, stdlib only)
+├── examples/
+│   ├── clean-storage                 # reference implementation (Python 3, stdlib only)
+│   └── test_clean_storage.py         # fixture tests (temp HOME, no real data)
 ├── LICENSE
 └── README.md
+```
+
+Run the reference tests (they use a throwaway home directory and never touch
+real data):
+
+```bash
+python3 examples/test_clean_storage.py
 ```
 
 The reference implementation in [`examples/clean-storage`](examples/clean-storage)

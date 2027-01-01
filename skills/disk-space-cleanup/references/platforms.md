@@ -150,5 +150,5 @@ Linux (`clean-storage.desktop`):
 Type=Application
 Name=Clean Storage
 Terminal=true
-Exec=%h/Developer/others/clean-storage
+Exec=sh -c "exec \"$HOME/Developer/others/clean-storage\""
 ```
